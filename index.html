@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>Color Editor</title>
+
+<style>
+  body { font-family: sans-serif; padding: 20px; }
+  #rules div { margin-bottom: 10px; }
+  canvas { border: 1px solid #ccc; margin-top: 20px; }
+
+  .tab {
+    display: inline-block;
+    padding: 6px 12px;
+    margin-right: 5px;
+    background: #eee;
+    cursor: pointer;
+    border-radius: 4px 4px 0 0;
+  }
+  .tab.active {
+    background: #fff;
+    border-bottom: 2px solid #fff;
+  }
+  #tabArea {
+    border-bottom: 2px solid #ccc;
+    margin-bottom: 10px;
+    padding-bottom: 5px;
+  }
+  .ruleRow {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .deleteRule {
+    background: #ff6666;
+    color: white;
+    border: none;
+    padding: 4px 8px;
+    cursor: pointer;
+    border-radius: 4px;
+  }
+
+  /* ★ 2列ボタンレイアウト */
+  #buttonGroup {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+  #buttonGroup button,
+  #buttonGroup select {
+    flex: 0 1 150px; 
+    min-width: 120px;
+  }
+</style>
+</head>
+
+<body>
+
+<h2>色変換ツール</h2>
+
+<input type="file" id="fileInput" accept="image/*" multiple><br><br>
+
+<div id="tabArea"></div>
+
+<div id="rules"></div>
+
+<!-- ★ ここにボタンをまとめる -->
+<div id="buttonGroup">
+  <button id="addRule">＋ 色置き換えルール追加</button>
+  <button id="apply">適用</button>
+  <button id="applyAll">すべてに適用</button>
+
+  <select id="outputType">
+    <option value="image/png">PNG</option>
+    <option value="image/jpeg">JPEG</option>
+    <option value="image/webp">WebP</option>
+  </select>
+
+  <button id="save">保存</button>
+  <button id="saveAll">一括保存（フォルダ）</button>
+
+  <button id="saveRules">ルール保存</button>
+  <button id="loadRules">ルール読み込み</button>
+</div>
+
+<div id="progressContainer" style="width: 300px; background: #ddd; height: 20px; margin-top: 20px; display:none;">
+  <div id="progressBar" style="height: 100%; width: 0%; background: #4caf50;"></div>
+</div>
+
+<div id="canvasArea"></div>
+
+<input type="file" id="rulesFile" accept="application/json" style="display:none;">
+
+<script>
+const fileInput = document.getElementById("fileInput");
+const tabArea = document.getElementById("tabArea");
+const canvasArea = document.getElementById("canvasArea");
+const rulesDiv = document.getElementById("rules");
+const addRuleBtn = document.getElementById("addRule");
+const applyBtn = document.getElementById("apply");
+const applyAllBtn = document.getElementById("applyAll");
+const saveBtn = document.getElementById("save");
+const saveAllBtn = document.getElementById("saveAll");
+const outputType = document.getElementById("outputType");
+
+let images = [];
+let currentIndex = -1;
+
+// ★ 画像読み込み
+fileInput.addEventListener("change", e => {
+
+  // ★★★ 読み込む前に全部リセット（ルール以外） ★★★
+  images = [];
+  currentIndex = -1;
+  canvasArea.innerHTML = "";
+  tabArea.innerHTML = "";
+
+  const files = [...e.target.files];
+
+  files.forEach(file => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement("canvas");
+        const ctx = canvas.getContext("2d");
+        canvas.width = img.width;
+        canvas.height = img.height;
+        ctx.drawImage(img, 0, 0);
+
+        images.push({ img, canvas, ctx, filename: file.name });
+        canvasArea.appendChild(canvas);
+
+        addTab(images.length - 1);
+        switchTab(images.length - 1);
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+});
+
+// タブ追加
+function addTab(index) {
+  const tab = document.createElement("div");
+  tab.className = "tab";
+  tab.textContent = "画像 " + (index + 1);
+  tab.dataset.index = index;
+  tab.onclick = () => switchTab(index);
+  tabArea.appendChild(tab);
+}
+
+// タブ切り替え
+function switchTab(index) {
+  currentIndex = index;
+
+  [...tabArea.children].forEach(tab => {
+    tab.classList.toggle("active", Number(tab.dataset.index) === index);
+  });
+
+  [...canvasArea.children].forEach((c, i) => {
+    c.style.display = i === index ? "block" : "none";
+  });
+}
+
+//★ルール保存(ダウンロード)
+document.getElementById("saveRules").addEventListener("click", () => {
+  const rules = getRules();
+  const blob = new Blob([JSON.stringify(rules, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "rules.json";
+  a.click();
+
+  URL.revokeObjectURL(url);
+});
+
+//★ルール読み込み
+document.getElementById("loadRules").addEventListener("click", () => {
+  document.getElementById("rulesFile").click();
+});
+
+document.getElementById("rulesFile").addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+
+  const text = await file.text();
+  const loadedRules = JSON.parse(text);
+
+  rebuildRulesUI(loadedRules);
+});
+
+//★ルールUIを作り直す関数
+function rebuildRulesUI(rules) {
+  rulesDiv.innerHTML = "";
+
+  rules.forEach(rule => {
+    const div = document.createElement("div");
+    div.className = "ruleRow";
+
+    div.innerHTML = `
+      <label><input type="checkbox" class="enabled" ${rule.enabled ? "checked" : ""}> 有効</label>
+      <input type="color" class="from" value="#${toHex(rule.from.r)}${toHex(rule.from.g)}${toHex(rule.from.b)}">
+      →
+      <input type="color" class="to" value="#${toHex(rule.to.r)}${toHex(rule.to.g)}${toHex(rule.to.b)}">
+      許容誤差:
+      <input type="number" class="threshold" value="${rule.threshold}" min="0" max="255">
+      <label><input type="checkbox" class="transparent" ${rule.transparent ? "checked" : ""}> 透過</label>
+      <button class="deleteRule">削除</button>
+    `;
+
+    div.querySelector(".deleteRule").onclick = () => div.remove();
+
+    rulesDiv.appendChild(div);
+  });
+}
+
+// ★ ルール追加
+addRuleBtn.addEventListener("click", () => {
+  const div = document.createElement("div");
+  div.className = "ruleRow";
+
+  div.innerHTML = `
+    <label><input type="checkbox" class="enabled" checked> 有効</label>
+    <input type="color" class="from">
+    →
+    <input type="color" class="to">
+    許容誤差:
+    <input type="number" class="threshold" value="30" min="0" max="255">
+    <label><input type="checkbox" class="transparent"> 透過</label>
+    <button class="deleteRule">削除</button>
+  `;
+
+  div.querySelector(".deleteRule").onclick = () => div.remove();
+
+  rulesDiv.appendChild(div);
+});
+
+// HEX → RGB
+function hexToRgb(hex) {
+  const v = hex.replace("#", "");
+  return {
+    r: parseInt(v.substring(0, 2), 16),
+    g: parseInt(v.substring(2, 4), 16),
+    b: parseInt(v.substring(4, 6), 16)
+  };
+}
+
+//★RGB → HEX 変換補助関数
+function toHex(v) {
+  return v.toString(16).padStart(2, "0");
+}
+
+// 色距離
+function colorDistance(r1, g1, b1, r2, g2, b2) {
+  return Math.sqrt(
+    (r1 - r2) ** 2 +
+    (g1 - g2) ** 2 +
+    (b1 - b2) ** 2
+  );
+}
+
+// ★ ルール取得
+function getRules() {
+  return [...rulesDiv.children].map(div => ({
+    enabled: div.querySelector(".enabled").checked,
+    from: hexToRgb(div.querySelector(".from").value),
+    to: hexToRgb(div.querySelector(".to").value),
+    threshold: Number(div.querySelector(".threshold").value),
+    transparent: div.querySelector(".transparent").checked
+  }));
+}
+
+// ★ 単体適用
+applyBtn.addEventListener("click", () => {
+  if (currentIndex === -1) return;
+  applyRulesToImage(currentIndex);
+});
+
+// ★ すべてに適用
+applyAllBtn.addEventListener("click", () => {
+  if (images.length === 0) return;
+
+  const rules = getRules();
+
+  images.forEach((imgObj, index) => {
+    applyRulesToImage(index, rules);
+  });
+
+  alert("すべての画像に適用しました！");
+});
+
+// ★ 画像にルール適用
+function applyRulesToImage(index, rules = null) {
+  const { img, canvas, ctx } = images[index];
+  ctx.drawImage(img, 0, 0);
+
+  const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const data = imgData.data;
+
+  if (!rules) rules = getRules();
+
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+
+    rules.forEach(rule => {
+      if (!rule.enabled) return;
+
+      if (colorDistance(r, g, b, rule.from.r, rule.from.g, rule.from.b) < rule.threshold) {
+        if (rule.transparent) {
+          data[i + 3] = 0;
+        } else {
+          data[i] = rule.to.r;
+          data[i + 1] = rule.to.g;
+          data[i + 2] = rule.to.b;
+        }
+      }
+    });
+  }
+
+  ctx.putImageData(imgData, 0, 0);
+}
+
+// ★ 単体保存（従来どおりダウンロード）
+saveBtn.addEventListener("click", () => {
+  if (currentIndex === -1) return;
+
+  const { canvas, filename } = images[currentIndex];
+  const type = outputType.value;
+
+  const base = filename.replace(/\.[^.]+$/, "");
+  const ext = type === "image/png" ? ".png"
+            : type === "image/jpeg" ? ".jpg"
+            : ".webp";
+
+  const newName = base + ext;
+
+  const link = document.createElement("a");
+  link.download = newName;
+  link.href = canvas.toDataURL(type);
+  link.click();
+});
+
+// ★ 一括保存（ユーザーが選んだフォルダに直接保存）
+// ★ 一括保存（進捗バー付き）
+saveAllBtn.addEventListener("click", async () => {
+  if (images.length === 0) return;
+  if (!window.showDirectoryPicker) {
+    alert("このブラウザはフォルダ保存に対応していません（Chrome / Edge 推奨）");
+    return;
+  }
+
+  const type = outputType.value;
+
+  // 進捗バー表示
+  const progressContainer = document.getElementById("progressContainer");
+  const progressBar = document.getElementById("progressBar");
+  progressContainer.style.display = "block";
+  progressBar.style.width = "0%";
+
+  try {
+    const dirHandle = await window.showDirectoryPicker();
+
+    for (let i = 0; i < images.length; i++) {
+      const imgObj = images[i];
+      const { canvas, filename } = imgObj;
+
+      const base = filename.replace(/\.[^.]+$/, "");
+      const ext = type === "image/png" ? ".png"
+                : type === "image/jpeg" ? ".jpg"
+                : ".webp";
+
+      const newName = base + ext;
+
+      // PNG は convertToBlob が不安定なので dataURL 方式のまま
+      const dataUrl = canvas.toDataURL(type);
+      const binary = atob(dataUrl.split(",")[1]);
+      const array = new Uint8Array(binary.length);
+      for (let j = 0; j < binary.length; j++) {
+        array[j] = binary.charCodeAt(j);
+      }
+      const blob = new Blob([array], { type });
+
+      const fileHandle = await dirHandle.getFileHandle(newName, { create: true });
+      const writable = await fileHandle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+
+      // ★ 進捗更新
+      const percent = Math.round(((i + 1) / images.length) * 100);
+      progressBar.style.width = percent + "%";
+    }
+
+    alert("選択したフォルダに一括保存しました！");
+  } catch (e) {
+    console.error(e);
+  } finally {
+    // 完了後に少し待って非表示
+    setTimeout(() => {
+      progressContainer.style.display = "none";
+    }, 500);
+  }
+});
+</script>
+
+</body>
+</html>
+Code made with Copilot
